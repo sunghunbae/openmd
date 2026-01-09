@@ -1,0 +1,9 @@
+[project]
+name = "openmd"
+version = "0.1.0"
+description = "Easy Setup for Routine Molecule Dynamics"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "openmm>=8.4.0.post2",
+]
