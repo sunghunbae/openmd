@@ -1,17 +1,14 @@
 ## Install
 
 ```sh
-$ mamba create -n openmd python=3.13 openmmforcefields pdbfixer openmm
-
-# or
-
-$ mamba env create -f environment.yml
+$ mamba create -n openmd python=3.13 cuda-version=13.x openmmforcefields pdbfixer openmm
 ```
 
 ## Usage
 
 ```py
 from openmd import ValidComplex
+from openmd.protocol import UDesmond
 
 vc = ValidComplex('protein_ligand_complex.cif')
 
@@ -24,7 +21,9 @@ vc.assign_ligand_charges()
 # build openmm system
 vc.build_system()
 
-vc.run()
+# run unbiased md emulating desmond protocol
+md = UDesmond(vc)
+md.run()
 ```
 
 ## Multi-Stage MD Simulation

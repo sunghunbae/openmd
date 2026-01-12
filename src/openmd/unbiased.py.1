@@ -1,417 +1,60 @@
-__all__ = ['ValidComplex',]
+__all__ = ['UnbiasedMD',]
 
 
-import io
-import numpy as np
+"""Unbiased Classical Molecular Dynamics"""
 
 from pathlib import Path
+from openmm import (
+    app, 
+    unit,
+    Platform,
+    LangevinMiddleIntegrator,
+    MonteCarloBarostat,
+    CustomExternalForce,
+    XmlSerializer,
+)
 
-from rdkit import Chem
-from rdkit.Chem import AllChem
+from .validcomplex import ValidComplex
 
-try:
-    from openmm import app, unit
-    from openmm import LangevinMiddleIntegrator
-    from openmm import CustomExternalForce
-    from openmm import MonteCarloBarostat
-    from openmm import XmlSerializer
 
-    from pdbfixer import PDBFixer
+def is_cuda_available() -> bool:
+    # Checks if the CUDA platform is available
+    for i in range(Platform.getNumPlatforms()):
+        if Platform.getPlatform(i).getName() == 'CUDA':
+            return True
+    return False
 
-    from openff.toolkit.topology import Molecule
-    from openmmforcefields.generators import SMIRNOFFTemplateGenerator
 
-except ImportError:
-    raise ImportError(
-        "openmm, pdbfixer, and openff toolkit are required.\n"
-        "Install with: mamba install openmm pdbfixer openff-toolkit openmmforcefields"
-    )
+class UnbiasedMD:
+    def __init__(self, complex: ValidComplex | Path | str):
+        if not is_cuda_available():
+            print("Warning: CUDA platform is NOT available.")
 
-from std import StdResid
-from unbiased import UMD
-
-class ValidComplex(UMD):
-    """Class for preparing valid protein/ligand complex structure.
-    
-    Issues with OpenFold3 and OpenEye Spruce
-        - OpenFold3 generates flat geometries instead of tetrahedral for undefined chiral center(s)
-        - OpenFold3 does not generate hydrogen atoms
-        - Spruce cannot assign either (S) nor (R) to these flat carbon atoms
-        - Spruce arbitrarily assigns double bond when inferring structures from coordinates
-
-    Issue with OpenForceField `Molecule.from_pdb_and_smiles()`
-        - not robust enough
-    """
-    
-    def __init__(self, 
-                 in_file: str | Path, 
-                 pH: float = 7.0, 
-                 max_displacement: float = 0.5,
-                 k: float = 1000.0,
-                 max_iter: int = 500,                 
-                 ):
-        """Initialize class object.
-
-        Args:
-            in_file (str | Path): input complex structure in mmcif format.
-            pH (float, optional): pH to be considered when adding hydrogens. Defaults to 7.0.
-            max_displacement (float, optional): max displacement (in A) during restrained optimization. Defaults to 0.5.
-            k (float, optional): force constant during restrained optimization. Defaults to 1000.0.
-            max_iter (int, optional): max number of iteration in restrained optimization. Defaults to 500.
-        """
-        if isinstance(in_file, Path):
-            in_file = in_file.as_posix()
-
-        self.in_file : str = in_file
-        self.parent : Path = Path(in_file).parent
-        self.prefix : str = Path(in_file).stem
-        self.mem_protein : io.StringIO = io.StringIO()
-        self.mem_ligand : io.StringIO = io.StringIO()
-        self.mem_ligand_charges: io.StringIO = io.StringIO()
-        self.pH : float = pH
-        self.quiet : bool = False
-        
-        # ligand
-        self.smiles : str = ''
-        self.rdmol : Chem.Mol = Chem.Mol()
-        self.rdmolH : Chem.Mol = Chem.Mol() # with hydrogens and 3D coords
-        self.atom_map : dict = {} # mapping from self.rdmol to source molecule
-        self.source : Chem.Mol = Chem.Mol()
-        self.off_mol : Molecule = Molecule()
-
-        # optimization
-        self.max_displacement: float = max_displacement
-        self.k: float = k
-        self.max_iter: int = max_iter
-
-        self.protein_modeller = None
-        self.ligand_modeller = None
-
-        super().__init__()
-        self.modeller = None
-        self.topology = None
-        self.positions = None
-        self.system = None
+        self.workdir = None
         self.integrator = None
         self.simulation = None
+        self.quiet : bool = False
 
-        # start from scratch if simulation environment does not exist
-        if not self.load_sim_env():
-            self._add_missing_atoms()
-            self._separate_protein_and_ligand()
+        if isinstance(complex, ValidComplex):
+            self.parent = complex.parent
+            self.prefix = complex.prefix
+            self.topology = complex.topology
+            self.positions = complex.positions
+            self.system = complex.system
+            self.restrained = complex.restrained
+            self._create_integrator()
+            self._create_simulation()
+            self.save_sim_env() 
+            # saving topology, positions, system, and integrator
 
-
-    def _add_missing_atoms(self) -> None:
-        """Add missing atoms such as OXT."""
-
-        self.fixer = PDBFixer(filename=self.in_file)
-        # fixer.findMissingResidues()
-        self.fixer.missingResidues = {}  # bypass logic
-        self.fixer.findMissingAtoms()
-        self.fixer.addMissingAtoms()
-        self.fixer.addMissingHydrogens(pH=self.pH)
-
-
-    def _separate_protein_and_ligand(self) -> None:
-        """Separate protein and ligand."""
-
-        protein_residues = []
-        solvent_residues = []
-        ligand_residues = []
-        divalent_ion_residues = []
-
-        for res in self.fixer.topology.residues():
-            if res.name in StdResid.protein:
-                protein_residues.append(res)
-            elif res.name in StdResid.water or res.name in StdResid.salts:
-                solvent_residues.append(res)
-            elif res.name in StdResid.divalent:
-                divalent_ion_residues.append(res)        
-            else:
-                ligand_residues.append(res)
-                if not self.quiet:
-                    print(f"found a ligand residue {res}")
-
-        # protein and divalent ions
-        self.protein_modeller = app.Modeller(self.fixer.topology, self.fixer.positions)
-        self.protein_modeller.delete([a for res in ligand_residues for a in res.atoms()])
-        self.protein_modeller.delete([a for res in solvent_residues for a in res.atoms()])
-
-        # ligand
-        self.ligand_modeller = app.Modeller(self.fixer.topology, self.fixer.positions)
-        self.ligand_modeller.delete([a for res in protein_residues for a in res.atoms()])
-        self.ligand_modeller.delete([a for res in solvent_residues for a in res.atoms()])
-        self.ligand_modeller.delete([a for res in divalent_ion_residues for a in res.atoms()])
+        elif isinstance(complex, Path) or isinstance(complex, str):
+            if isinstance(complex, Path):
+                complex = complex.as_posix()
+            self.parent : Path = Path(complex).parent
+            self.prefix : str = Path(complex).stem
+            self.load_sim_env()
+            # loading topology, positions, system, and integrator
         
-        app.PDBFile.writeFile(
-            self.protein_modeller.topology,
-            self.protein_modeller.positions,
-            self.mem_protein,
-            keepIds=True
-        )
-
-        app.PDBFile.writeFile(
-            self.ligand_modeller.topology,
-            self.ligand_modeller.positions,
-            self.mem_ligand,
-            keepIds=False
-        )
-        # keepIds (optional): A boolean value (default is False). 
-        # If True, the residue and chain IDs specified in the Topology are used; 
-        # otherwise, new ones are generated. The caller is responsible 
-        # for ensuring the IDs are PDB-compliant if this is set to True
-
-        
-    def _create_atom_map(self) -> dict:
-        """Create atom map between self.rdmol and source molecule based on connectivity only."""
-
-        target = Chem.RWMol(self.rdmol) # copy
-        
-        # Use SMARTS with any bonds (~)
-        for b in target.GetBonds():
-            b.SetBondType(Chem.BondType.SINGLE)
-            b.SetIsAromatic(False)
-        
-        smarts = Chem.MolToSmarts(target).replace("-", "~")
-        query = Chem.MolFromSmarts(smarts)
-        
-        match = self.source.GetSubstructMatch(query)
-        if not match:
-            raise ValueError("No connectivity match found")
-            
-        return dict(enumerate(match))
-
-
-    def _import_coord(self) -> Chem.Mol:
-        """Import 3D coordinates from source molecule."""
-
-        target = Chem.RWMol(self.rdmol) # copy
-        
-        if not self.atom_map:
-            self.create_atom_map(self.source)
-            
-        # Check if molecules have conformers
-        if self.source.GetNumConformers() == 0:
-            raise ValueError("Source molecule needs coordinates (conformers) first.")
-    
-        # Ensure the destination molecule has a writable conformer (add one if necessary)
-        # The default behavior when setting positions is to add a conformer if none exists
-        conf = target.GetConformer(0) if target.GetNumConformers() > 0 else Chem.Conformer(target.GetNumAtoms())
-        
-        # Iterate over the map numbers and copy positions
-        for target_idx, source_idx in self.atom_map.items():
-            # Get the position from the source conformer
-            pos = self.source.GetConformer(0).GetAtomPosition(source_idx)
-            # Set the position in the destination conformer
-            conf.SetAtomPosition(target_idx, pos)
-                
-        # Add the conformer back to the molecule if a new one was created
-        if target.GetNumConformers() == 0:
-            target.AddConformer(conf, assignId=True)
-    
-        return target
-        
-
-
-    def _optimize(self) -> Chem.Mol:
-        """Optimize the molecule using MMFF94 with positional restraints."""
-
-        mol = Chem.AddHs(self.rdmol, addCoords=True)
-        
-        conf = mol.GetConformer()
-        original_coords = np.array([conf.GetAtomPosition(i) for i in range(mol.GetNumAtoms())])
-
-        # Get MMFF properties
-        mmff_props = AllChem.MMFFGetMoleculeProperties(mol, mmffVariant='MMFF94')
-        if mmff_props is None:
-            raise ValueError("Could not get MMFF properties for molecule")
-    
-        # Create force field
-        ff = AllChem.MMFFGetMoleculeForceField(mol, mmff_props, confId=0)
-        if ff is None:
-            raise ValueError("Could not create MMFF force field")
-
-        # Add positional restraints
-        restraint_count = 0
-        for i in range(mol.GetNumAtoms()):
-            atom = mol.GetAtomWithIdx(i)
-            if atom.GetAtomicNum() > 1:
-                ff.MMFFAddPositionConstraint(i, self.max_displacement, self.k)
-                restraint_count += 1
-    
-        # Optimize
-        initial_energy = ff.CalcEnergy()
-        converged = ff.Minimize(maxIts=self.max_iter)
-        final_energy = ff.CalcEnergy()
-    
-        # Calculate RMSD
-        optimized_coords = np.array([mol.GetConformer().GetAtomPosition(i) for i in range(mol.GetNumAtoms())])
-        rmsd = np.sqrt(np.mean(np.sum((original_coords - optimized_coords)**2, axis=1)))
-
-        if not self.quiet:
-            print(f"Added restraints to {restraint_count} atoms")
-            print(f"Initial energy: {initial_energy:.2f} kcal/mol")
-            print(f"Final energy: {final_energy:.2f} kcal/mol")
-            print(f"RMSD from original: {rmsd:.3f} Å")
-        
-        return mol
-
-
-    def remove_water(self) -> None:
-        pass
-
-
-    def fix_ligand(self, smiles: str) -> None:
-        """Fix stereochemistry of ligand with restrained geometry optimization.
-
-        Args:
-            smiles (str): target SMILES.
-
-        Returns:
-            None
-        """
-        self.smiles = smiles
-        self.rdmol = Chem.MolFromSmiles(smiles)
-        self.source = Chem.MolFromPDBBlock(self.mem_ligand.getvalue(), removeHs=True, sanitize=False)
-        self.atom_map = self._create_atom_map()
-        self.rdmol = self._import_coord()
-        self.rdmolH = self._optimize()
-
-
-    def assign_ligand_charges(self, partial_charge_method: str ='am1bcc') -> None:
-        """Assign ligand charges.
-
-        Args:
-            partial_charge_method (str, optional): charge assignment method. Defaults to 'am1bcc'.
-        
-        Returns:
-            None
-        """
-        self.off_mol = Molecule.from_rdkit(self.rdmolH)
-        self.off_mol.assign_partial_charges(partial_charge_method=partial_charge_method)
-        self.off_mol.to_file(self.mem_ligand_charges, file_format='sdf')
-
-        
-    def _add_solvent(self) -> None:
-        """Solvate simulation box using addSolvent()."""
-        self.modeller.addSolvent(
-            self.forcefield,
-            model= self.solvent,
-            padding= self.box_padding * unit.nanometer,
-            ionicStrength= self.salt_conc * unit.molar,
-            positiveIon= self.positive_ion,
-            negativeIon= self.negative_ion
-        )
-
-
-    def build_system(self,
-                    ff_ligand: str = "openff-2.2.1.offxml", # Sage
-                    ff_protein: str = "amber/protein.ff14SB.xml",
-                    ff_water: str = "amber/tip3p_standard.xml",
-                    solvent: str = 'tip3p',
-                    box_padding: float = 1.0,
-                    salt_conc: float = 0.15, # 0.15 M
-                    positive_ion: str = 'Na+',
-                    negative_ion: str = 'Cl-',) -> None:
-        """Build Openmm System object.
-
-        Notes:
-            System contains:
-                - Particles (masses)
-                - Forces (bonded, nonbonded, constraints, barostat, etc.)
-                - Periodic box vectors
-            But, it does NOT contain:
-                - Atomic coordinates
-                - Velocities
-                - Integrator state
-                - Random number seeds
-                - Thermostat/barostat internal state
-            So, saving only the System lets you rebuild a simulation, but not continue it.
-
-        Args:
-            ff_ligand (str, optional): forcefield for ligand. Defaults to "openff-2.2.1.offxml".
-            ff_protein (str, optional): forcefield for protein. Defaults to "amber/protein.ff14SB.xml".
-            ff_water (str, optional): forcefield for water. Defaults to "amber/tip3p_standard.xml".
-            solvent (str, optional): solvent model. Defaults to 'tip3p'.
-            box_padding (float, optional): simulation box solvation padding. Defaults to 1.0 nm.
-            salt_conc (float, optional): salt concentration in M. Defaults to 0.15.
-            positive_ion (str, optional): positive ion. Defaults to 'Na+'.
-            negative_ion (str, optional): negative ion. Defaults to 'Cl-'.
-
-        Returns:
-            openmm.System: OpenMM SyStem object.
-        """
-        
-        self.modeller = app.Modeller(
-            self.protein_modeller.topology, 
-            self.protein_modeller.positions,
-            )
-
-        # Add ligand
-        self.modeller.add(
-            self.off_mol.to_topology().to_openmm(), 
-            self.off_mol.conformers[0].to_openmm(),
-            )
-        
-        # force field
-        self.forcefield = app.ForceField(ff_protein, ff_water)
-        
-        # load OpenFF ligand FF
-        smirnoff = SMIRNOFFTemplateGenerator(molecules=[self.off_mol], forcefield=ff_ligand)
-        
-        self.forcefield.registerTemplateGenerator(smirnoff.generator)
-
-        self.solvent = solvent
-        self.box_padding = box_padding
-        self.salt_conc = salt_conc
-        self.positive_ion = positive_ion
-        self.negative_ion = negative_ion
-        self._add_solvent()
-
-        self.system = self.forcefield.createSystem(
-            self.modeller.topology,
-            nonbondedMethod= app.PME,
-            nonbondedCutoff= 1.0 * unit.nanometer,
-            constraints= app.HBonds
-        )
-
-        self.topology = self.modeller.topology
-        self.positions = self.modeller.positions
-
-
-    def save_protein(self) -> None:
-        """Save the fixed protein to a PDB file.
-
-        Returns:
-            None
-        """
-        filename = self.parent / f'{self.prefix}_protein.pdb'
-        with open(filename, "w") as f:
-            app.PDBFile.writeFile(
-                self.protein_modeller.topology,
-                self.protein_modeller.positions,
-                f,
-                keepIds=True
-            )
-
-
-    def save_ligand(self) -> None:
-        """Save the optimized (charged) ligand to an SDF file.
-
-        Returns: 
-            None
-        """
-        if not self.rdmolH:
-            raise ValueError("we may need to fix the ligand first. use fix_ligand()")
-        
-        filename = self.parent / f'{self.prefix}_ligand.sdf'
-
-        if len(self.mem_ligand_charges.getvalue()) > 0:
-            self.off_mol.to_file(filename, file_format='sdf')
-        else:
-            off_mol = Molecule.from_rdkit(self.rdmolH)
-            off_mol.to_file(filename, file_format='sdf')
-
 
     def save_complex(self) -> None:
         """Save the fixed protein to a PDB file.
@@ -428,20 +71,19 @@ class ValidComplex(UMD):
                 keepIds=True
             )
 
+
     def load_complex(self) -> bool:
         filename = self.parent / f'{self.prefix}_complex.pdb'
         if not filename.exists():
             return False
-        
         pdb = app.PDBFile(filename.as_posix())
-
         self.topology = pdb.topology
         self.positions = pdb.positions
-
         return True
     
-    
+
     def save_system(self) -> None:
+        # system contains positional restraints (CustomExternalForce)
         filename = self.parent / f"{self.prefix}_system.xml"
         with open(filename, "w") as f:
             f.write(XmlSerializer.serialize(self.system))
@@ -506,32 +148,28 @@ class ValidComplex(UMD):
 
     def save_checkpoint(self, tag: str) -> None:
         # Save an immediate binary checkpoint
-        filename = (self.workdir / f'{self.prefix}_{tag}.cpk').as_posix()
+        filename = (self.workdir / f'{self.prefix}_{tag}.cpt').as_posix()
         self.simulation.saveCheckpoint(filename)
 
 
     def load_checkpoint(self, tag: str) -> bool:
-        filename = self.workdir / f'{self.prefix}_{tag}.cpk'
-        
+        filename = self.workdir / f'{self.prefix}_{tag}.cpt'
         if not filename.exists():
             return False
-        
         if not self.simulation:
             self.load_sim_env()
-
         # For loading a checkpoint (requires identical System/Platform/OpenMM)
         with open(filename, 'rb') as f:
             self.simulation.context.loadCheckpoint(f.read())
             # checkpoint does not remember positional restraints 
-
         return True
     
 
     def _create_integrator(self) -> None:
         self.integrator = LangevinMiddleIntegrator(
-            self.temperature,
+            300 * unit.kelvin,
             1 / unit.picosecond,
-            self.timestep,
+            2 * unit.femtosecond,
         )
 
 
@@ -542,31 +180,22 @@ class ValidComplex(UMD):
         force.addPerParticleParameter("x0")
         force.addPerParticleParameter("y0")
         force.addPerParticleParameter("z0")
-        
-        restrained_residues = set()
-        
-        # add restrained atoms
-        for atom in self.topology.atoms():
-            res = atom.residue.name
-            if atom.element.symbol == 'H' or res in StdResid.solvent or res in StdResid.divalent:
-                continue
-            i = atom.index
+                
+        for i in self.restrained:
             pos = self.positions[i]
             force.addParticle(i, pos.value_in_unit(unit.nanometer))
-            # just for reporting non-protein residues
-            if res not in StdResid.std_protein_residues:
-                restrained_residues.add(res)
         
         self.system.addForce(force)
         
         if not self.quiet:
             print(f"posres k={k} kcal/(A**2 mol) on heavy atoms")
-            print("posres on non-protein/non-solvent residues: " + ','.join(restrained_residues))
-
+            
 
     def _create_simulation(self) -> None:
-        self._add_posres()
-        # posres should be added before creating simulation       
+        # check if posres is already in the system
+        if not self._is_posres_found():
+            self._add_posres()
+            # posres should be added before creating simulation       
         self.simulation = app.Simulation(self.topology, self.system, self.integrator)
         self.simulation.context.setPositions(self.positions)
         
@@ -583,6 +212,14 @@ class ValidComplex(UMD):
             self.list_forces()
             print()
 
+
+    def _is_posres_found(self) -> bool:
+        for force in self.system.getForces():
+            if isinstance(force, CustomExternalForce) and \
+                "k*periodicdistance" in force.getEnergyFunction():
+                return True
+        return False
+    
 
     def list_forces(self) -> None:
         for i, force in enumerate(self.system.getForces()):
@@ -607,6 +244,7 @@ class ValidComplex(UMD):
         # This directly updates the parameter value in the Context, 
         # which is where the simulation state is held. 
         # No further update is needed. 
+
 
     def _get_posres(self) -> float:
         return self.simulation.context.getParameter("k")
@@ -662,10 +300,9 @@ class ValidComplex(UMD):
     def _step_1_energy_minimization(self, tag: str = 'min') -> None:
         if self.load_checkpoint(tag):
             return
-        
         # Minimize energy
         if not self.quiet:
-            print("Energy minimization")
+            print("(1) Energy minimization")
         self.simulation.reporters.append(
             app.StateDataReporter(
                 (self.workdir / f'{self.prefix}_{tag}.ene').as_posix(),
@@ -675,15 +312,13 @@ class ValidComplex(UMD):
                 temperature=True,
                 volume=True,
                 density=True))
-
         self.simulation.minimizeEnergy()
         # defaults:
         #   tolerance: The default value is 10.0 kJ/mole. 
         #       The minimization stops when the energy change falls below this tolerance.
         #   maxIterations: The default value is 0. When set to 0 (the default), 
         #       minimization continues until convergence is achieved, 
-        #       regardless of the number of iterations performed. 
-
+        #       regardless of the number of iterations performed.
         self.simulation.reporters.pop()
         self.save_checkpoint(tag)
 
@@ -691,16 +326,12 @@ class ValidComplex(UMD):
     def _step_2_Brownian(self, tag: str = 'brownian') -> None:
         if self.load_checkpoint(tag):
             return
-        
         if not self.quiet:
-            print(f'Brownian Dynamics NVT (T= 10 K, posres_k=50 kcal/mol/A**2, dt=1 fs, t=100 ps)')
-
+            print(f'(2) Brownian Dynamics NVT (T= 10 K, posres_k=50 kcal/mol/A**2, dt=1 fs, t=100 ps)')
         self._change_temperature(temp=10, reset=True)
         self._change_integrator(temp=10, friction=50, timestep=1) # strong damping
         self._change_posres(k=50)
-
         steps = self._get_steps(ps=100)
-
         # add reporter
         self.simulation.reporters.append(
             app.StateDataReporter(
@@ -712,28 +343,21 @@ class ValidComplex(UMD):
                 temperature=True,
                 volume=True,
                 density=True))
-        
         self.simulation.step(steps)
-    
         # remove reporter
         self.simulation.reporters.pop()
-
         self.save_checkpoint(tag)
 
 
     def _step_3_NVT_cold(self, tag: str = 'nvt_cold') -> None:
         if self.load_checkpoint(tag):
             return
-        
         if not self.quiet:
-            print(f'NVT (T= 10 K, posres_k=50 kcal/mol/A**2, dt=2 fs, t=12 ps)')
-        
+            print(f'(3) NVT (T= 10 K, posres_k=50 kcal/mol/A**2, dt=2 fs, t=12 ps)')
         self._change_temperature(temp=10)
         self._change_integrator(temp=10, friction=1, timestep=2)
         self._change_posres(k=50)
-
         steps = self._get_steps(ps=12)
-
         # add reporter
         self.simulation.reporters.append(
             app.StateDataReporter(
@@ -745,9 +369,8 @@ class ValidComplex(UMD):
                 temperature=True,
                 volume=True,
                 density=True))
-        
+        # run simulation
         self.simulation.step(steps)
-    
         # remove reporter
         self.simulation.reporters.pop()
         self.save_checkpoint(tag)
@@ -756,17 +379,13 @@ class ValidComplex(UMD):
     def _step_4_NPT_cold(self, tag: str = 'npt_cold') -> None:
         if self.load_checkpoint(tag):
             return
-        
         if not self.quiet:
-            print(f'NPT (T= 10 K, posres_k=10 kcal/mol/A**2, dt=2 fs, t=12 ps)')
-        
+            print(f'(4) NPT (T= 10 K, posres_k=10 kcal/mol/A**2, dt=2 fs, t=12 ps)')
         self._change_temperature(temp=10)
         self._change_integrator(temp=10, friction=1, timestep=2)
         self._change_posres(k=10)
         self._add_barostat(frequency=25)
-
         steps = self._get_steps(ps=12)
-
         # add reporter
         self.simulation.reporters.append(
             app.StateDataReporter(
@@ -777,9 +396,8 @@ class ValidComplex(UMD):
                 temperature=True,
                 volume=True,
                 density=True))
-        
+        # run simulation
         self.simulation.step(steps)
-        
         # remove reporter
         self.simulation.reporters.pop()
         self.save_checkpoint(tag)
@@ -788,17 +406,13 @@ class ValidComplex(UMD):
     def _step_5_NPT_heating(self, tag: str = 'npt_warm') -> None:
         if self.load_checkpoint(tag):
             return
-        
         # NVT warm up
         if not self.quiet:
-            print(f'NPT heating (T= 10-300 K, posres_k=2 kcal/mol/A**2, dt=2 fs, t=12 ps)')
-        
+            print(f'(5) NPT heating (T= 10-300 K, posres_k=2 kcal/mol/A**2, dt=2 fs, t=12 ps)')
         self._change_temperature(temp=10)
         self._change_integrator(temp=10, friction=1, timestep=2)
         self._change_posres(k=2)
-
         steps = self._get_steps(ps=12)
-
         # add reporter
         self.simulation.reporters.append(
             app.StateDataReporter(
@@ -809,12 +423,11 @@ class ValidComplex(UMD):
                 temperature=True,
                 volume=True,
                 density=True))
-        
+        # gradually heat up the system
         self._ramp_temperature(steps, 
                                start=10, 
                                end=(self.temperature / unit.kelvin), 
                                tempstep=5)
-        
         # remove reporter
         self.simulation.reporters.pop()
         self.save_checkpoint(tag)
@@ -823,16 +436,13 @@ class ValidComplex(UMD):
     def _step_6_NPT_unrestrained(self, tag: str = 'npt_free') -> None:
         if self.load_checkpoint(tag):
             return
-        
         if not self.quiet:
-            print(f'NPT unrestrained (T= 300 K, posres_k=0 kcal/mol/A**2, dt=2 fs, t=24 ps)')
-
+            print(f'(6) NPT unrestrained (T= 300 K, posres_k=0 kcal/mol/A**2, dt=2 fs, t=24 ps)')
         self._change_temperature(temp= (self.temperature / unit.kelvin))
         self._change_integrator(temp= (self.temperature / unit.kelvin), friction=1, timestep=2)
         self._change_posres(k=0)
-
         steps = self._get_steps(ps=24)
-
+        # add reporter
         self.simulation.reporters.append(
             app.StateDataReporter(
                 (self.workdir / f'{self.prefix}_{tag}.ene').as_posix(), 
@@ -842,23 +452,21 @@ class ValidComplex(UMD):
                 temperature=True,
                 volume=True,
                 density=True))
-
+        # run simulation
         self.simulation.step(steps)
-
+        # remove reporter
         self.simulation.reporters.pop()
         self.save_checkpoint(tag)
 
 
     def _resume_prod_simulation(self) -> bool:
         # similar to load_checkpoint()
-        filename = self.workdir / f'{self.prefix}_{self.tag}.cpk'
+        filename = self.workdir / f'{self.prefix}_{self.tag}.cpt'
         if not filename.exists():
             return False
-        
         # restarting from a checkpoint requires identical System/Platform/OpenMM
         if not self.simulation:
             self.load_sim_env()
-
         with open(filename, 'rb') as f:
             self.simulation.context.loadCheckpoint(f.read())
             steps_done = self.simulation.currentStep
@@ -873,13 +481,11 @@ class ValidComplex(UMD):
                     app.CheckpointReporter(
                         self.checkpoint_path.as_posix(), 
                         self.checkpoint_steps))
-                
                 self.simulation.reporters.append(
                     app.DCDReporter(
                         self.trajectory_path.as_posix(),
                         self.trajectory_steps,
                         append=True))
-                
                 self.simulation.reporters.append(
                     app.StateDataReporter(
                         self.state_data_path.as_posix(), 
@@ -890,15 +496,15 @@ class ValidComplex(UMD):
                         volume=True,
                         density=True,
                         append=True))
-            
+                # run simulations
                 self.simulation.step(remaining_steps)
-
         return True
 
 
     def _step_7_production(self) -> None:
         if not self.quiet:
             print(f"NPT production ({self.time.in_units_of(unit.nanosecond)})")
+            print(f'(7) NPT production (T= {self.temperature}, dt={self.timestep}, t={self.time})')
             print(f"trajectory {self.trajectory_path}")
             print(
                 f"{'trajectory interval':<20}= "
@@ -911,25 +517,21 @@ class ValidComplex(UMD):
             print(
                 f"{'trajectory frames':<20}= {str(self.trajectory_frames):>9}"
             )
-
         if not self._resume_prod_simulation():
-
             self._change_temperature(temp= (self.temperature / unit.kelvin))
             self._change_integrator(temp= (self.temperature / unit.kelvin), 
                                     friction=1.0, 
                                     timestep= (self.timestep / unit.femtosecond))
             self._change_posres(k=0)
-
+            # add reporters
             self.simulation.reporters.append(
                 app.CheckpointReporter(
                     self.checkpoint_path.as_posix(), 
                     self.checkpoint_steps))
-            
             self.simulation.reporters.append(
                 app.DCDReporter(
                     self.trajectory_path.as_posix(),
                     self.trajectory_steps))
-            
             self.simulation.reporters.append(
                 app.StateDataReporter(
                     self.state_data_path.as_posix(), 
@@ -939,7 +541,7 @@ class ValidComplex(UMD):
                     temperature=True,
                     volume=True,
                     density=True))
-            
+            # run simulation
             self.simulation.step(self.steps)
 
 
@@ -1035,10 +637,6 @@ class ValidComplex(UMD):
             self._step_7_production()
         
         else:
-            self._create_integrator()
-            self._create_simulation()
-            self.save_sim_env()
-
             self._step_1_energy_minimization()
             self._step_2_Brownian()
             self._step_3_NVT_cold()
