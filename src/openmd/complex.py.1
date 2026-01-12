@@ -9,7 +9,6 @@ from pathlib import Path
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
-
 try:
     from openmm import app, unit
     from openmm import LangevinMiddleIntegrator
@@ -28,9 +27,10 @@ except ImportError:
         "Install with: mamba install openmm pdbfixer openff-toolkit openmmforcefields"
     )
 
+from std import StdResid
+from unbiased import UMD
 
-
-class ValidComplex:
+class ValidComplex(UMD):
     """Class for preparing valid protein/ligand complex structure.
     
     Issues with OpenFold3 and OpenEye Spruce
@@ -42,14 +42,6 @@ class ValidComplex:
     Issue with OpenForceField `Molecule.from_pdb_and_smiles()`
         - not robust enough
     """
-
-    std_protein_residues = {
-        "ALA","ARG","ASN","ASP","CYS","GLU","GLN","GLY",
-        "HIS","ILE","LEU","LYS","MET","PHE","PRO","SER",
-        "THR","TRP","TYR","VAL"
-        }
-    
-    std_solvent_residues = {"HOH", "NA", "CL"}
     
     def __init__(self, 
                  in_file: str | Path, 
@@ -94,6 +86,8 @@ class ValidComplex:
 
         self.protein_modeller = None
         self.ligand_modeller = None
+
+        super().__init__()
         self.modeller = None
         self.topology = None
         self.positions = None
@@ -122,22 +116,33 @@ class ValidComplex:
         """Separate protein and ligand."""
 
         protein_residues = []
+        solvent_residues = []
         ligand_residues = []
-        
+        divalent_ion_residues = []
+
         for res in self.fixer.topology.residues():
-            if res.name in ValidComplex.std_protein_residues:
+            if res.name in StdResid.protein:
                 protein_residues.append(res)
+            elif res.name in StdResid.water or res.name in StdResid.salts:
+                solvent_residues.append(res)
+            elif res.name in StdResid.divalent:
+                divalent_ion_residues.append(res)        
             else:
                 ligand_residues.append(res)
                 if not self.quiet:
                     print(f"found a ligand residue {res}")
 
+        # protein and divalent ions
         self.protein_modeller = app.Modeller(self.fixer.topology, self.fixer.positions)
         self.protein_modeller.delete([a for res in ligand_residues for a in res.atoms()])
+        self.protein_modeller.delete([a for res in solvent_residues for a in res.atoms()])
 
+        # ligand
         self.ligand_modeller = app.Modeller(self.fixer.topology, self.fixer.positions)
         self.ligand_modeller.delete([a for res in protein_residues for a in res.atoms()])
-
+        self.ligand_modeller.delete([a for res in solvent_residues for a in res.atoms()])
+        self.ligand_modeller.delete([a for res in divalent_ion_residues for a in res.atoms()])
+        
         app.PDBFile.writeFile(
             self.protein_modeller.topology,
             self.protein_modeller.positions,
@@ -250,6 +255,10 @@ class ValidComplex:
             print(f"RMSD from original: {rmsd:.3f} Å")
         
         return mol
+
+
+    def remove_water(self) -> None:
+        pass
 
 
     def fix_ligand(self, smiles: str) -> None:
@@ -475,9 +484,7 @@ class ValidComplex:
             return False
         if not self.load_system():
             return False
-        # Create simulation
-        self.simulation = app.Simulation(self.topology, self.system, self.integrator)
-        self.simulation.context.setPositions(self.positions)
+        self._create_simulation()
         return True
 
 
@@ -505,21 +512,33 @@ class ValidComplex:
 
     def load_checkpoint(self, tag: str) -> bool:
         filename = self.workdir / f'{self.prefix}_{tag}.cpk'
+        
         if not filename.exists():
             return False
+        
         if not self.simulation:
             self.load_sim_env()
 
         # For loading a checkpoint (requires identical System/Platform/OpenMM)
         with open(filename, 'rb') as f:
             self.simulation.context.loadCheckpoint(f.read())
+            # checkpoint does not remember positional restraints 
+
         return True
+    
+
+    def _create_integrator(self) -> None:
+        self.integrator = LangevinMiddleIntegrator(
+            self.temperature,
+            1 / unit.picosecond,
+            self.timestep,
+        )
 
 
-    def _impose_posres(self, tag='ini') -> None:
+    def _add_posres(self, k=50.0) -> None:
         # create a positional restraint force
         force = CustomExternalForce("k*periodicdistance(x, y, z, x0, y0, z0)^2")
-        force.addGlobalParameter("k", self.posres_k * unit.kilocalories_per_mole/unit.angstrom**2)
+        force.addGlobalParameter("k", k * unit.kilocalories_per_mole/unit.angstrom**2)
         force.addPerParticleParameter("x0")
         force.addPerParticleParameter("y0")
         force.addPerParticleParameter("z0")
@@ -529,20 +548,115 @@ class ValidComplex:
         # add restrained atoms
         for atom in self.topology.atoms():
             res = atom.residue.name
-            if atom.element.symbol == 'H' or res in ValidComplex.std_solvent_residues:
+            if atom.element.symbol == 'H' or res in StdResid.solvent or res in StdResid.divalent:
                 continue
             i = atom.index
             pos = self.positions[i]
             force.addParticle(i, pos.value_in_unit(unit.nanometer))
-            if res not in ValidComplex.std_protein_residues:
+            # just for reporting non-protein residues
+            if res not in StdResid.std_protein_residues:
                 restrained_residues.add(res)
+        
         self.system.addForce(force)
         
         if not self.quiet:
-            print(f"posres k={self.posres_k} kcal/(A**2 mol) on heavy atoms")
+            print(f"posres k={k} kcal/(A**2 mol) on heavy atoms")
             print("posres on non-protein/non-solvent residues: " + ','.join(restrained_residues))
 
-        self.save_checkpoint(tag)
+
+    def _create_simulation(self) -> None:
+        self._add_posres()
+        # posres should be added before creating simulation       
+        self.simulation = app.Simulation(self.topology, self.system, self.integrator)
+        self.simulation.context.setPositions(self.positions)
+        
+        if not self.quiet:
+            print("\nSimulation created.")
+            params = ','.join(list(self.simulation.context.getParameters().keys()))
+            print(
+                f"Atoms: {self.topology.getNumAtoms()}, "
+                f"Residues: {self.topology.getNumResidues()}, "
+                f"Chains: {self.topology.getNumChains()}, "
+                f"Constraints: {self.simulation.system.getNumConstraints()}\n"
+                f"Parameters: {params}"
+                )
+            self.list_forces()
+            print()
+
+
+    def list_forces(self) -> None:
+        for i, force in enumerate(self.system.getForces()):
+            if isinstance(force, CustomExternalForce) and \
+                "k*periodicdistance" in force.getEnergyFunction():
+                print(f"Force {i}: {force.__class__.__name__}")
+                print(f"    positional restraints")
+            else:
+                print(f"Force {i}: {force.__class__.__name__}")
+            try:
+                for j in range(force.getNumGlobalParameters()):
+                    k = force.getGlobalParameterName(j)
+                    v = force.getGlobalParameterDefaultValue(j)
+                    print(f"    global parameter {k} {v}")
+            except AttributeError:
+                continue
+
+
+    def _change_posres(self, k: float) -> None:
+        self.simulation.context.setParameter(
+            "k", k * unit.kilocalories_per_mole/unit.angstrom**2)
+        # This directly updates the parameter value in the Context, 
+        # which is where the simulation state is held. 
+        # No further update is needed. 
+
+    def _get_posres(self) -> float:
+        return self.simulation.context.getParameter("k")
+    
+
+    def _change_temperature(self, temp: float, reset: bool = False) -> None:
+        self.integrator.setTemperature(temp * unit.kelvin)
+        # setTemperature() tells the thermostat the new target
+        # Changes the thermostat target
+        # Affects future dynamics
+        # Does not modify current particle velocities
+        if reset:
+            self.simulation.context.setVelocitiesToTemperature(temp * unit.kelvin)
+            # setVelocitiesToTemperature() would erase physical velocity 
+            # correlations and prevent a long relaxation period
+            # Reassigns velocities from a Maxwell–Boltzmann distribution
+            # Affects the instantaneous kinetic temperature
+            # Has no memory: next step depends on integrator & forces
+
+
+    def _change_integrator(self, temp: float, friction: float, timestep: float) -> None:
+        self.integrator.setTemperature(temp * unit.kelvin)
+        self.integrator.setFriction(friction / unit.picosecond)
+        self.integrator.setStepSize(timestep * unit.femtosecond)
+
+
+    def _get_steps(self, ps: float) -> int:
+        dt = self.integrator.getStepSize() # Quantity with units
+        steps = ps * unit.picoseconds / dt
+        return steps
+    
+
+    def _add_barostat(self, frequency: int = 25) -> None:
+        self.barostat = self.system.addForce(
+            MonteCarloBarostat(self.pressure, self.temperature,  frequency))
+        self.simulation.context.reinitialize(preserveState=True)
+
+
+    def _ramp_temperature(self, steps: int, start: float, end: float, tempstep: float = 5.0):
+        start_ = start * unit.kelvin
+        end_ = end * unit.kelvin
+        dT = tempstep * unit.kelvin
+        num_ramps = int((end_ - start_)/dT + 0.5) 
+        # ex. (300-10)/5 = 58
+        # ~100 steps for every 5 degree increase
+        steps_block = steps // num_ramps
+        for i in range(num_ramps): # 0..59
+            T = min(start_ + (i+1)*dT, end_)
+            self.integrator.setTemperature(T)
+            self.simulation.step(steps_block)
 
 
     def _step_1_energy_minimization(self, tag: str = 'min') -> None:
@@ -574,16 +688,85 @@ class ValidComplex:
         self.save_checkpoint(tag)
 
 
-    def _step_2_NVT_warming_up(self, tag: str = 'nvt') -> None:
+    def _step_2_Brownian(self, tag: str = 'brownian') -> None:
         if self.load_checkpoint(tag):
             return
         
-        # NVT warm up
         if not self.quiet:
-            print(f'NVT equilibration ({self.time_nvt_equi.in_units_of(unit.picosecond)}) / warming up')
-        dT = 5.0 * unit.kelvin
-        num_ramps = int(self.temperature / dT + 0.5)
-        self.simulation.context.setVelocitiesToTemperature(dT)
+            print(f'Brownian Dynamics NVT (T= 10 K, posres_k=50 kcal/mol/A**2, dt=1 fs, t=100 ps)')
+
+        self._change_temperature(temp=10, reset=True)
+        self._change_integrator(temp=10, friction=50, timestep=1) # strong damping
+        self._change_posres(k=50)
+
+        steps = self._get_steps(ps=100)
+
+        # add reporter
+        self.simulation.reporters.append(
+            app.StateDataReporter(
+                (self.workdir / f'{self.prefix}_{tag}.ene').as_posix(), 
+                1000,
+                step=True,
+                potentialEnergy=True,
+                kineticEnergy=True, # kinetic energy should low
+                temperature=True,
+                volume=True,
+                density=True))
+        
+        self.simulation.step(steps)
+    
+        # remove reporter
+        self.simulation.reporters.pop()
+
+        self.save_checkpoint(tag)
+
+
+    def _step_3_NVT_cold(self, tag: str = 'nvt_cold') -> None:
+        if self.load_checkpoint(tag):
+            return
+        
+        if not self.quiet:
+            print(f'NVT (T= 10 K, posres_k=50 kcal/mol/A**2, dt=2 fs, t=12 ps)')
+        
+        self._change_temperature(temp=10)
+        self._change_integrator(temp=10, friction=1, timestep=2)
+        self._change_posres(k=50)
+
+        steps = self._get_steps(ps=12)
+
+        # add reporter
+        self.simulation.reporters.append(
+            app.StateDataReporter(
+                (self.workdir / f'{self.prefix}_{tag}.ene').as_posix(), 
+                1000,
+                step=True,
+                potentialEnergy=True,
+                kineticEnergy=True, # kinetic energy should low
+                temperature=True,
+                volume=True,
+                density=True))
+        
+        self.simulation.step(steps)
+    
+        # remove reporter
+        self.simulation.reporters.pop()
+        self.save_checkpoint(tag)
+
+
+    def _step_4_NPT_cold(self, tag: str = 'npt_cold') -> None:
+        if self.load_checkpoint(tag):
+            return
+        
+        if not self.quiet:
+            print(f'NPT (T= 10 K, posres_k=10 kcal/mol/A**2, dt=2 fs, t=12 ps)')
+        
+        self._change_temperature(temp=10)
+        self._change_integrator(temp=10, friction=1, timestep=2)
+        self._change_posres(k=10)
+        self._add_barostat(frequency=25)
+
+        steps = self._get_steps(ps=12)
+
         # add reporter
         self.simulation.reporters.append(
             app.StateDataReporter(
@@ -594,32 +777,29 @@ class ValidComplex:
                 temperature=True,
                 volume=True,
                 density=True))
-        # 100 steps for every 5 degree increase
-        steps_block = self.steps_nvt_equi // num_ramps
-        for i in range(num_ramps): # 0..59
-            T = min((i+1)*dT, self.temperature)
-            self.integrator.setTemperature(T)
-            self.simulation.step(steps_block)
+        
+        self.simulation.step(steps)
         
         # remove reporter
         self.simulation.reporters.pop()
         self.save_checkpoint(tag)
 
 
-    def _step_3_NPT_posres(self, tag: str = 'npt_posres') -> None:
+    def _step_5_NPT_heating(self, tag: str = 'npt_warm') -> None:
         if self.load_checkpoint(tag):
             return
         
+        # NVT warm up
         if not self.quiet:
-            print(f'NPT equilibration ({self.time_npt_equi.in_units_of(unit.picosecond)}) / posres')
+            print(f'NPT heating (T= 10-300 K, posres_k=2 kcal/mol/A**2, dt=2 fs, t=12 ps)')
+        
+        self._change_temperature(temp=10)
+        self._change_integrator(temp=10, friction=1, timestep=2)
+        self._change_posres(k=2)
 
-        # Using Barostat means NPT simulation
-        # default frequency value (25) might be too aggressive.
-        # larger frequency means gentler volume changes
-        self.barostat = self.system.addForce(
-            MonteCarloBarostat(self.pressure, self.temperature,  100))
-        self.simulation.context.reinitialize(preserveState=True)
+        steps = self._get_steps(ps=12)
 
+        # add reporter
         self.simulation.reporters.append(
             app.StateDataReporter(
                 (self.workdir / f'{self.prefix}_{tag}.ene').as_posix(), 
@@ -630,25 +810,28 @@ class ValidComplex:
                 volume=True,
                 density=True))
         
-        self.simulation.step(self.steps_npt_equi)
+        self._ramp_temperature(steps, 
+                               start=10, 
+                               end=(self.temperature / unit.kelvin), 
+                               tempstep=5)
         
+        # remove reporter
         self.simulation.reporters.pop()
         self.save_checkpoint(tag)
 
     
-    def _step_3_NPT_releasing_posres(self, tag: str = 'npt_unrestrained') -> None:
+    def _step_6_NPT_unrestrained(self, tag: str = 'npt_free') -> None:
         if self.load_checkpoint(tag):
             return
         
         if not self.quiet:
-            print(f'NPT equilibration ({self.time_npt_equi.in_units_of(unit.picosecond)}) / releasing posres')
+            print(f'NPT unrestrained (T= 300 K, posres_k=0 kcal/mol/A**2, dt=2 fs, t=24 ps)')
 
-        # Using Barostat means NPT simulation
-        # default frequency value (25) might be too aggressive.
-        # larger frequency means gentler volume changes
-        self.barostat = self.system.addForce(
-            MonteCarloBarostat(self.pressure, self.temperature,  100))
-        self.simulation.context.reinitialize(preserveState=True)
+        self._change_temperature(temp= (self.temperature / unit.kelvin))
+        self._change_integrator(temp= (self.temperature / unit.kelvin), friction=1, timestep=2)
+        self._change_posres(k=0)
+
+        steps = self._get_steps(ps=24)
 
         self.simulation.reporters.append(
             app.StateDataReporter(
@@ -659,26 +842,63 @@ class ValidComplex:
                 temperature=True,
                 volume=True,
                 density=True))
-        
-        # Releasing posres
-        # 100 x 1 % decrease of POSRES force constant
-        # end point should be zero
-        num_ramps = 100
-        dk = self.posres_k / float(num_ramps)
-        steps_block = self.steps_npt_equi // num_ramps
-        for i in range(num_ramps):
-            k = min(self.posres_k - dk * (i+1), self.posres_k) * unit.kilocalories_per_mole/unit.angstrom**2
-            self.simulation.context.setParameter('k', k)
-            self.simulation.step(steps_block)
-        
+
+        self.simulation.step(steps)
+
         self.simulation.reporters.pop()
         self.save_checkpoint(tag)
 
 
-    def _step_4_production(self) -> None:
-        # Production
+    def _resume_prod_simulation(self) -> bool:
+        # similar to load_checkpoint()
+        filename = self.workdir / f'{self.prefix}_{self.tag}.cpk'
+        if not filename.exists():
+            return False
+        
+        # restarting from a checkpoint requires identical System/Platform/OpenMM
+        if not self.simulation:
+            self.load_sim_env()
+
+        with open(filename, 'rb') as f:
+            self.simulation.context.loadCheckpoint(f.read())
+            steps_done = self.simulation.currentStep
+            remaining_steps = self.steps - steps_done
+            print(f"loaded checkpoint: {steps_done} done {remaining_steps} remaining")
+            if remaining_steps > 0:
+                # checkpoint does not remember posres.
+                # but, production simulation does not use posres
+                # so, posres is not added here.
+                # checkpoint does not remember reporters.
+                self.simulation.reporters.append(
+                    app.CheckpointReporter(
+                        self.checkpoint_path.as_posix(), 
+                        self.checkpoint_steps))
+                
+                self.simulation.reporters.append(
+                    app.DCDReporter(
+                        self.trajectory_path.as_posix(),
+                        self.trajectory_steps,
+                        append=True))
+                
+                self.simulation.reporters.append(
+                    app.StateDataReporter(
+                        self.state_data_path.as_posix(), 
+                        self.state_data_steps,
+                        step=True,
+                        potentialEnergy=True,
+                        temperature=True,
+                        volume=True,
+                        density=True,
+                        append=True))
+            
+                self.simulation.step(remaining_steps)
+
+        return True
+
+
+    def _step_7_production(self) -> None:
         if not self.quiet:
-            print(f"NPT production ({self.time_prod.in_units_of(unit.nanosecond)})")
+            print(f"NPT production ({self.time.in_units_of(unit.nanosecond)})")
             print(f"trajectory {self.trajectory_path}")
             print(
                 f"{'trajectory interval':<20}= "
@@ -689,60 +909,63 @@ class ValidComplex:
                 f"{self.checkpoint_steps:>9} steps"
             )
             print(
-                f"{'trajectory frames':<20}= {str(self.frames_trajectory):>9}"
+                f"{'trajectory frames':<20}= {str(self.trajectory_frames):>9}"
             )
-            
 
-        self.simulation.reporters.append(
-            app.CheckpointReporter(
-                self.checkpoint_path.as_posix(), 
-                self.checkpoint_steps))
-        
-        self.simulation.reporters.append(
-            app.DCDReporter(
-                self.trajectory_path.as_posix(), 
-                self.trajectory_steps))
-        
-        self.simulation.reporters.append(
-            app.StateDataReporter(
-                self.state_data_path.as_posix(), 
-                self.trajectory_steps,
-                step=True,
-                potentialEnergy=True,
-                temperature=True,
-                volume=True,
-                density=True))
-        
-        self.simulation.step(self.steps_prod)
+        if not self._resume_prod_simulation():
+
+            self._change_temperature(temp= (self.temperature / unit.kelvin))
+            self._change_integrator(temp= (self.temperature / unit.kelvin), 
+                                    friction=1.0, 
+                                    timestep= (self.timestep / unit.femtosecond))
+            self._change_posres(k=0)
+
+            self.simulation.reporters.append(
+                app.CheckpointReporter(
+                    self.checkpoint_path.as_posix(), 
+                    self.checkpoint_steps))
+            
+            self.simulation.reporters.append(
+                app.DCDReporter(
+                    self.trajectory_path.as_posix(),
+                    self.trajectory_steps))
+            
+            self.simulation.reporters.append(
+                app.StateDataReporter(
+                    self.state_data_path.as_posix(), 
+                    self.state_data_steps,
+                    step=True,
+                    potentialEnergy=True,
+                    temperature=True,
+                    volume=True,
+                    density=True))
+            
+            self.simulation.step(self.steps)
 
 
     def run(self,
             temperature: float = 300.0,
             pressure: float = 1.0, 
-            friction : float = 1.0,
-            posres_k : float = 1000.0,
             timestep : float = 2.0,
-            time_nvt_equi : float = 500.0,
-            time_npt_equi : float = 2.0,
-            time_prod : float = 10.0,
-            report_interval : int = 1000,
+            time : float = 10.0,
+            state_data_interval : float = 100,
             trajectory_interval : float = 100,
             checkpoint_interval : float = 100,
+            tag: str = 'prod',
             workdir : str| Path | None = None):
         """Run multi-stage MD simulation.
+
+        Note:
+            All arguments apply to the production stage.
 
         Args:
             temperature (float, optional): temperature in K. Defaults to 300.0.
             pressure (float, optional): pressure in bar. Defaults to 1.0.
-            friction (float, optional): friction coefficient. Defaults to 1.0.
-            posres_k (float, optional): force constant for positional restraints. Defaults to 1000.0.
             timestep (float, optional): timestep in femtosecond. Defaults to 2.0.
-            time_nvt_equi (float, optional): NVT equilibration time in ps. Defaults to 500.0.
-            time_npt_equi (float, optional): NPT equilibration time in ns. Defaults to 2.0.
-            time_prod (float, optional): production time in ns. Defaults to 10.0.
-            report_interval (int, optional): report interval steps. Defaults to 1000.
-            trajectory_interval (float, optional): production trajectory interval time in ps. Defaults to 100.
-            checkpoint_interval (float, optional): production checkpoint interval time in ps. Defaults to 100.
+            time (float, optional): time in ns. Defaults to 10.0.
+            report_interval (float, optional): report interval time in ps. Defaults to 100.
+            trajectory_interval (float, optional): trajectory interval time in ps. Defaults to 100.
+            checkpoint_interval (float, optional): checkpoint interval time in ps. Defaults to 100.
             workdir (str | Path | None, optional): output directory. Defaults to None (same directory as input).
         """
         if workdir is None:
@@ -750,77 +973,87 @@ class ValidComplex:
         elif isinstance(workdir, str):
             self.workdir = Path(workdir)
 
-        self.log_path = self.workdir / f'{self.prefix}.log'
-        
-        # production
-        self.state_data_path = self.workdir / f'{self.prefix}.ene'
-        self.checkpoint_path = self.workdir / f'{self.prefix}.cpt'
-        self.trajectory_path = self.workdir / f'{self.prefix}.dcd'
-
-        self.trajectory_interval = trajectory_interval * unit.picoseconds
-        self.checkpoint_interval = checkpoint_interval * unit.picoseconds
-        
+        # production stage settings
         self.temperature = temperature * unit.kelvin
         self.pressure = pressure * unit.bar
-        self.friction = friction / unit.picosecond
         self.timestep = timestep * unit.femtoseconds
-        self.time_nvt_equi = time_nvt_equi * unit.picoseconds
-        self.time_npt_equi = time_npt_equi * unit.nanoseconds
-        self.time_prod = time_prod * unit.nanoseconds
-        self.report_interval = report_interval # steps
+        self.time = time * unit.nanoseconds
+        self.steps = int(self.time / self.timestep + 0.5)
+        self.tag = tag
+        
+        # state data
+        self.state_data_path = self.workdir / f'{self.prefix}_{self.tag}.ene'
+        self.state_data_interval = state_data_interval * unit.picoseconds
+        self.state_data_steps = int(self.state_data_interval / self.timestep + 0.5)
 
-        self.posres_k = posres_k # kilocalories_per_mole/angstrom**2
+        # checkpoint
+        self.checkpoint_path = self.workdir / f'{self.prefix}_{self.tag}.cpt'
+        self.checkpoint_interval = checkpoint_interval * unit.picoseconds
+        self.checkpoint_steps = int(self.checkpoint_interval / self.timestep + 0.5)
 
-        self.steps_nvt_equi = int(self.time_nvt_equi / self.timestep + 0.5)
-        self.steps_npt_equi = int(self.time_prod / self.timestep + 0.5)
-        self.steps_prod = int(self.time_prod / self.timestep + 0.5)
-        self.steps_trajectory = int(self.trajectory_interval / self.timestep + 0.5)
-        self.steps_checkpoint = int(self.checkpoint_interval / self.timestep + 0.5)
+        # trajectory
+        self.trajectory_path = self.workdir / f'{self.prefix}_{self.tag}.dcd'
+        self.trajectory_interval = trajectory_interval * unit.picoseconds
+        self.trajectory_steps = int(self.trajectory_interval / self.timestep + 0.5)
+        self.trajectory_frames = int(self.time / self.trajectory_interval + 0.5)
 
-        self.frames_trajectory = self.steps_prod // self.steps_trajectory
+        # log
+        self.log_path = self.workdir / f'{self.prefix}.log'
+        
 
-        # Test checkpoint
-        if self.load_checkpoint(tag='npt_unrestrained'):
-            self._step_4_production()
+        if self.load_checkpoint(tag='npt_free'):
+            self._step_7_production()
 
-        if self.load_checkpoint(tag='npt_posres'):
-            self._step_3_NPT_releasing_posres()
-            self._step_4_production()
+        elif self.load_checkpoint(tag='npt_warm'):
+            self._step_6_NPT_unrestrained()
+            self._step_7_production()
 
-        elif self.load_checkpoint(tag='nvt'):
-            self._step_3_NPT_posres()
-            self._step_3_NPT_releasing_posres()
-            self._step_4_production()
+        elif self.load_checkpoint(tag='npt_cold'):
+            self._step_5_NPT_heating()
+            self._step_6_NPT_unrestrained()
+            self._step_7_production()
 
+        elif self.load_checkpoint(tag='nvt_cold'):
+            self._step_4_NPT_cold()
+            self._step_5_NPT_heating()
+            self._step_6_NPT_unrestrained()
+            self._step_7_production()
+        
+        elif self.load_checkpoint(tag='brownian'):
+            self._step_3_NVT_cold()
+            self._step_4_NPT_cold()
+            self._step_5_NPT_heating()
+            self._step_6_NPT_unrestrained()
+            self._step_7_production()
+        
         elif self.load_checkpoint(tag='min'):
-            self._step_2_NVT_warming_up()
-            self._step_3_NPT_posres()
-            self._step_3_NPT_releasing_posres()
-            self._step_4_production()
-
+            self._step_2_Brownian()
+            self._step_3_NVT_cold()
+            self._step_4_NPT_cold()
+            self._step_5_NPT_heating()
+            self._step_6_NPT_unrestrained()
+            self._step_7_production()
+        
         else:
-            # Setup integrator
-            self.integrator = LangevinMiddleIntegrator(
-                self.temperature,
-                self.friction,
-                self.timestep,
-            )
-            
-            # Create simulation
-            self.simulation = app.Simulation(self.topology, self.system, self.integrator)
-            self.simulation.context.setPositions(self.positions)
-            self._impose_posres()
+            self._create_integrator()
+            self._create_simulation()
             self.save_sim_env()
 
             self._step_1_energy_minimization()
-            self._step_2_NVT_warming_up()
-            self._step_3_NPT_posres()
-            self._step_3_NPT_releasing_posres()
-            self._step_4_production()
+            self._step_2_Brownian()
+            self._step_3_NVT_cold()
+            self._step_4_NPT_cold()
+            self._step_5_NPT_heating()
+            self._step_6_NPT_unrestrained()
+            self._step_7_production()
         
         # Save final state
         if not self.quiet:
-            print(f"\nSimulation complete! Trajectory saved to {self.prefix}.dcd")
+            print(
+                f"\nSimulation complete!"
+                f"\nTrajectory saved to {self.prefix}.dcd"
+                f"\nThe last structure saved to {self.prefix}_final.pdb"
+                )
         
         with open(workdir / f"{self.prefix}_final.pdb", "w") as f:
             positions = self.simulation.context.getState(getPositions=True).getPositions()
