@@ -4,15 +4,7 @@ __all__ = ['UDesmond',]
 """Unbiased Classical Molecular Dynamics"""
 
 from pathlib import Path
-from openmm import (
-    app, 
-    unit,
-    Platform,
-    LangevinMiddleIntegrator,
-    MonteCarloBarostat,
-    CustomExternalForce,
-    XmlSerializer,
-)
+from openmm import app, unit
 
 from openmd.unbiased import UnbiasedMD
 from openmd.validcomplex import ValidComplex
@@ -27,19 +19,8 @@ class UDesmond(UnbiasedMD):
     def _stage_0(self, stage: int = 0) -> None:
         if self.load_checkpoint(stage):
             return
-        # Minimize energy
         if not self.quiet:
-            print(f"({stage}) Energy minimization")
-        tag = self.tags[stage]
-        self.simulation.reporters.append(
-            app.StateDataReporter(
-                (self.workdir / f'{self.prefix}_{tag}.ene').as_posix(),
-                10,
-                step=True,
-                potentialEnergy=True,
-                temperature=True,
-                volume=True,
-                density=True))
+            print(f"({stage}) Energy Minimization")
         self.simulation.minimizeEnergy()
         # defaults:
         #   tolerance: The default value is 10.0 kJ/mole. 
@@ -47,24 +28,22 @@ class UDesmond(UnbiasedMD):
         #   maxIterations: The default value is 0. When set to 0 (the default), 
         #       minimization continues until convergence is achieved, 
         #       regardless of the number of iterations performed.
-        self.simulation.reporters.pop()
-        self.save_checkpoint(tag)
+        self.save_checkpoint(stage)
 
 
     def _stage_1(self, stage: int = 1) -> None:
-        tag = self.tags[stage]
         if self.load_checkpoin(stage):
             return
         if not self.quiet:
-            print(f'({stage}) Brownian Dynamics NVT (T= 10 K, posres_k=50 kcal/mol/A**2, dt=1 fs, t=100 ps)')
+            print(f'({stage}) Brownian Dynamics NVT (T= 10 K, posres_k=1000 kJ/mol/nm**2, dt=1 fs, t=100 ps)')
         self._change_temperature(temp=10, reset=True)
         self._change_integrator(temp=10, friction=50, timestep=1) # strong damping
-        self._change_posres(k=50)
+        self._change_posres(k=1000)
         steps = self._get_steps(ps=100)
         # add reporter
         self.simulation.reporters.append(
             app.StateDataReporter(
-                (self.workdir / f'{self.prefix}_{tag}.ene').as_posix(), 
+                (self.workdir / f'{self.prefix}_{self.tags[stage]}.ene').as_posix(), 
                 1000,
                 step=True,
                 potentialEnergy=True,
@@ -79,19 +58,18 @@ class UDesmond(UnbiasedMD):
 
 
     def _stage_2(self, stage: int = 2) -> None:
-        tag = self.tags[stage]
         if self.load_checkpoint(stage):
             return
         if not self.quiet:
-            print(f'({stage}) NVT (T= 10 K, posres_k=50 kcal/mol/A**2, dt=2 fs, t=12 ps)')
+            print(f'({stage}) NVT (T= 10 K, posres_k=1000 kJ/mol/nm**2, dt=2 fs, t=12 ps)')
         self._change_temperature(temp=10)
         self._change_integrator(temp=10, friction=1, timestep=2)
-        self._change_posres(k=50)
+        self._change_posres(k=1000)
         steps = self._get_steps(ps=12)
         # add reporter
         self.simulation.reporters.append(
             app.StateDataReporter(
-                (self.workdir / f'{self.prefix}_{tag}.ene').as_posix(), 
+                (self.workdir / f'{self.prefix}_{self.tags[stage]}.ene').as_posix(), 
                 1000,
                 step=True,
                 potentialEnergy=True,
@@ -107,20 +85,19 @@ class UDesmond(UnbiasedMD):
 
 
     def _stage_3(self, stage: int = 3) -> None:
-        tag = self.tags[stage]
         if self.load_checkpoint(stage):
             return
         if not self.quiet:
-            print(f'({stage}) NPT (T= 10 K, posres_k=10 kcal/mol/A**2, dt=2 fs, t=12 ps)')
+            print(f'({stage}) NPT (T= 10 K, posres_k=200 kJ/mol/nm**2, dt=2 fs, t=12 ps)')
         self._change_temperature(temp=10)
         self._change_integrator(temp=10, friction=1, timestep=2)
-        self._change_posres(k=10)
+        self._change_posres(k=200)
         self._add_barostat(frequency=25)
         steps = self._get_steps(ps=12)
         # add reporter
         self.simulation.reporters.append(
             app.StateDataReporter(
-                (self.workdir / f'{self.prefix}_{tag}.ene').as_posix(), 
+                (self.workdir / f'{self.prefix}_{self.tags[stage]}.ene').as_posix(), 
                 1000,
                 step=True,
                 potentialEnergy=True,
@@ -135,20 +112,19 @@ class UDesmond(UnbiasedMD):
 
 
     def _stage_4(self, stage: int = 4) -> None:
-        tag = self.tags[stage]
         if self.load_checkpoint(stage):
             return
         # NVT warm up
         if not self.quiet:
-            print(f'({stage}) NPT heating (T= 10-300 K, posres_k=2 kcal/mol/A**2, dt=2 fs, t=12 ps)')
+            print(f'({stage}) NPT heating (T= 10-300 K, posres_k=40 kJ/mol/nm**2, dt=2 fs, t=12 ps)')
         self._change_temperature(temp=10)
         self._change_integrator(temp=10, friction=1, timestep=2)
-        self._change_posres(k=2)
+        self._change_posres(k=40)
         steps = self._get_steps(ps=12)
         # add reporter
         self.simulation.reporters.append(
             app.StateDataReporter(
-                (self.workdir / f'{self.prefix}_{tag}.ene').as_posix(), 
+                (self.workdir / f'{self.prefix}_{self.tags[stage]}.ene').as_posix(), 
                 1000,
                 step=True,
                 potentialEnergy=True,
@@ -166,11 +142,10 @@ class UDesmond(UnbiasedMD):
 
     
     def _stage_5(self, stage: int = 5) -> None:
-        tag = self.tags[stage]
         if self.load_checkpoint(stage):
             return
         if not self.quiet:
-            print(f'({stage}) NPT unrestrained (T= 300 K, posres_k=0 kcal/mol/A**2, dt=2 fs, t=24 ps)')
+            print(f'({stage}) NPT unrestrained (T= 300 K, posres_k=0 kJ/mol/nm**2, dt=2 fs, t=24 ps)')
         self._change_temperature(temp= (self.temperature / unit.kelvin))
         self._change_integrator(temp= (self.temperature / unit.kelvin), friction=1, timestep=2)
         self._change_posres(k=0)
@@ -178,7 +153,7 @@ class UDesmond(UnbiasedMD):
         # add reporter
         self.simulation.reporters.append(
             app.StateDataReporter(
-                (self.workdir / f'{self.prefix}_{tag}.ene').as_posix(), 
+                (self.workdir / f'{self.prefix}_{self.tags[stage]}.ene').as_posix(), 
                 1000,
                 step=True,
                 potentialEnergy=True,
@@ -272,7 +247,15 @@ class UDesmond(UnbiasedMD):
         self.timestep = timestep * unit.femtoseconds
         self.time = time * unit.nanoseconds
         self.steps = int(self.time / self.timestep + 0.5)
-        self.tags = ['0_min', '1_brownian', '2_nvt_cold', '3_npt_cold', '4_npt_warm', '5_npt_free', '6_prod']
+        self.tags = [
+            '0_min', 
+            '1_brownian', 
+            '2_nvt_cold', 
+            '3_npt_cold', 
+            '4_npt_warm', 
+            '5_npt_free', 
+            '6_prod',
+            ]
         
         # state data
         self.state_data_path = self.workdir / f'{self.prefix}_{self.tags[-1]}.ene'

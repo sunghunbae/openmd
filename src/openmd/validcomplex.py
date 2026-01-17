@@ -1,16 +1,24 @@
 __all__ = ['ValidComplex',]
 
-
 import io
+import sys
+import logging
+from turtle import st
 import numpy as np
 
 from pathlib import Path
+from importlib.metadata import version
 
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
 try:
-    from openmm import app, unit
+    from openmm import (
+        app, 
+        unit, 
+        CustomExternalForce, 
+        XmlSerializer,
+    )
 
     from pdbfixer import PDBFixer
 
@@ -22,6 +30,12 @@ except ImportError:
         "openmm, pdbfixer, and openff toolkit are required.\n"
         "-> mamba install openmm pdbfixer openmmforcefields openff-toolkit"
     )
+
+
+from .utils import setup_logger
+
+
+logger = logging.getLogger(__name__)
 
 
 class ValidComplex:
@@ -48,15 +62,17 @@ class ValidComplex:
         }
     
     std_divalent_ion_residues = {
-        "MG",
+        "MG" , "ZN", "CA", "MN", "FE", "CU", "CO", "CD", "NI", "SR", "BA", 
         }
     
     def __init__(self, 
-                 in_file: str | Path, 
+                 in_file: str | Path,
+                 remove_solvent: bool = True,
                  pH: float = 7.0, 
                  max_displacement: float = 0.5,
                  k: float = 1000.0,
-                 max_iter: int = 500,                 
+                 max_iter: int = 500,
+                 quiet: bool = False,                
                  ):
         """Initialize class object.
 
@@ -76,8 +92,8 @@ class ValidComplex:
         self.mem_protein : io.StringIO = io.StringIO()
         self.mem_ligand : io.StringIO = io.StringIO()
         self.mem_ligand_charges: io.StringIO = io.StringIO()
+        self.remove_solvent : bool = remove_solvent
         self.pH : float = pH
-        self.quiet : bool = False
         
         # ligand
         self.smiles : str = ''
@@ -92,22 +108,28 @@ class ValidComplex:
         self.k: float = k
         self.max_iter: int = max_iter
 
-        self.fixer = None
-
-        self.residue_group = {}
-        self.atom_group = {}
+        self.fixer = PDBFixer(in_file)
         self.protein_modeller = None
         self.ligand_modeller = None
         self.modeller = None
         self.restrained = []
+        self.system = None
+        
+        setup_logger(logger, self.parent, self.prefix, quiet=quiet)
+
+        logger.info(f"openmd {version('openmd')}")
+        logger.info(f"pdbfixer {version('pdbfixer')}")
+        logger.info(f"openmmforcefields {version('openmmforcefields')}")
+        logger.info(f"openff-toolkit {version('openff-toolkit')}")
+        logger.info(f"rdkit {version('rdkit')}")
+        logger.info(f"scipy {version('scipy')}")
 
         self._add_missing_atoms()
-        self._separate_protein_and_ligand()
+        self._sort_protein_and_ligand_residues()
 
 
     def _add_missing_atoms(self) -> None:
         """Add missing atoms such as OXT."""
-        self.fixer = PDBFixer(filename=self.in_file)
         # fixer.findMissingResidues()
         self.fixer.missingResidues = {}  # bypass logic
         self.fixer.findMissingAtoms()
@@ -115,58 +137,58 @@ class ValidComplex:
         self.fixer.addMissingHydrogens(pH=self.pH)
 
 
-    def _group_residues(self) -> None:
+    def _sort_protein_and_ligand_residues(self) -> None:
+        """Sort protein and ligand."""
         groups: list[str] = ['protein', 'solvent', 'divalent', 'ligand']
-        self.residue_group = {k:[] for k in groups}
-        self.atom_group = {k:[] for k in groups}
-        
+        residue_group = {k: set() for k in groups}
         for res in self.fixer.topology.residues():
             if res.name in ValidComplex.std_protein_residues:
-                self.residue_group['protein'].append(res)
-                self.atom_group['protein'].extend(res.atoms())
+                residue_group['protein'].add(res.name)
             elif res.name in ValidComplex.std_solvent_residues:
-                self.residue_group['solvent'].append(res)
-                self.atom_group['solvent'].extend(res.atoms())
+                residue_group['solvent'].add(res.name)
             elif res.name in ValidComplex.std_divalent_ion_residues:
-                self.residue_group['divalent'].append(res)
-                self.atom_group['divalent'].extend(res.atoms())        
+                residue_group['divalent'].add(res.name)
             else:
-                self.residue_group['ligand'].append(res)
-                self.atom_group['ligand'].extend(res.atoms())
-                if not self.quiet:
-                    print(f"found a ligand residue {res}")
+                residue_group['ligand'].add(res.name)
+                logger.info(f"ligand residue found {res.name}")
 
-
-    def _add_restrained_atoms(self) -> None:
-        restrained_non_protein_residues = set()
-        for atom in self.topology.atoms():
-            res = atom.residue.name
-            if atom.element.symbol == 'H' or \
-                res in ValidComplex.std_solvent_residues or \
-                res in ValidComplex.std_divalent_ion_residues :
-                continue
-            self.restrained.append(atom.index)
-            # just for reporting non-protein residues
-            if res not in ValidComplex.std_protein_residues:
-                restrained_non_protein_residues.add(res)
-        print(f"restrained atoms total {len(self.restrained)}")
-        print("restrained non-protein residues: " + ','.join(restrained_non_protein_residues))
-
-
-    def _separate_protein_and_ligand(self) -> None:
-        """Separate protein and ligand."""
-        self._group_residues()
-        
         # protein (including structural divalent ions)
+        logger.info("protein preparation:")
         self.protein_modeller = app.Modeller(self.fixer.topology, self.fixer.positions)
-        self.protein_modeller.delete(self.atom_group['solvent'])
-        self.protein_modeller.delete(self.atom_group['ligand'])
+        residues_to_delete = []
+        for res in self.protein_modeller.topology.residues():
+            if (self.remove_solvent and (res.name in residue_group['solvent'])) or \
+                (res.name in residue_group['ligand']):
+                logger.info(f"  deleting: {res}")
+                residues_to_delete.append(res)
+        self.protein_modeller.delete(residues_to_delete)
+        # non-standard residues        
+        for res in self.protein_modeller.topology.residues():
+            if res.name not in ValidComplex.std_protein_residues:
+                logger.info(f"  including non-protein: {res}")
+        logger.info(f"  number of residues: {self.protein_modeller.topology.getNumResidues()}")
+
+        self._check_clashes(
+            self.protein_modeller.topology, 
+            self.protein_modeller.positions)
 
         # ligand
+        logger.info("ligand preparation:")
         self.ligand_modeller = app.Modeller(self.fixer.topology, self.fixer.positions)
-        self.ligand_modeller.delete(self.atom_group['solvent'])
-        self.ligand_modeller.delete(self.atom_group['protein'])
-        self.ligand_modeller.delete(self.atom_group['divalent'])
+        residues_to_delete = []
+        for res in self.ligand_modeller.topology.residues():
+            if res.name in residue_group['protein'] or \
+               res.name in residue_group['solvent'] or \
+               res.name in residue_group['divalent']:
+                residues_to_delete.append(res)
+            else:
+                logger.info(f"  keeping: {res}")
+        self.ligand_modeller.delete(residues_to_delete)
+        logger.info(f"  number of residues: {self.ligand_modeller.topology.getNumResidues()}")
+
+        self._check_clashes(
+            self.ligand_modeller.topology, 
+            self.ligand_modeller.positions)
 
         app.PDBFile.writeFile(
             self.protein_modeller.topology,
@@ -185,6 +207,37 @@ class ValidComplex:
         # If True, the residue and chain IDs specified in the Topology are used; 
         # otherwise, new ones are generated. The caller is responsible 
         # for ensuring the IDs are PDB-compliant if this is set to True
+
+
+    def _add_posres(self, k: float = 1000.0) -> None:
+        # create a positional restraint force
+        force = CustomExternalForce("k*periodicdistance(x, y, z, x0, y0, z0)^2")
+        force.addGlobalParameter("k", k * unit.kilojoules_per_mole / unit.nanometer**2)
+        force.addPerParticleParameter("x0")
+        force.addPerParticleParameter("y0")
+        force.addPerParticleParameter("z0")
+
+        restrained_non_protein_residues = set()
+
+        for atom in self.topology.atoms():
+            res = atom.residue.name
+            if atom.element.symbol == 'H' or \
+                res in ValidComplex.std_solvent_residues or \
+                res in ValidComplex.std_divalent_ion_residues :
+                continue
+            i = atom.index
+            self.restrained.append(i)
+            pos = self.positions[i]
+            force.addParticle(i, pos.value_in_unit(unit.nanometer))
+            # just for reporting non-protein residues
+            if res not in ValidComplex.std_protein_residues:
+                restrained_non_protein_residues.add(res)
+            
+        self.system.addForce(force)
+        logger.info("positional restraints added to the system:")
+        logger.info(f"  on {len(self.restrained)} heavy atoms")
+        logger.info(f"  non-protein residue(s): {', '.join(restrained_non_protein_residues)}")
+        logger.info(f"  k= {k} kJ/mol/nm**2")
 
         
     def _create_atom_map(self) -> dict:
@@ -272,12 +325,11 @@ class ValidComplex:
         # Calculate RMSD
         optimized_coords = np.array([mol.GetConformer().GetAtomPosition(i) for i in range(mol.GetNumAtoms())])
         rmsd = np.sqrt(np.mean(np.sum((original_coords - optimized_coords)**2, axis=1)))
-
-        if not self.quiet:
-            print(f"Added restraints to {restraint_count} atoms")
-            print(f"Initial energy: {initial_energy:.2f} kcal/mol")
-            print(f"Final energy: {final_energy:.2f} kcal/mol")
-            print(f"RMSD from original: {rmsd:.3f} Å")
+        logger.info(f"ligand optimized with MMFF:")
+        logger.info(f"  positional restraints on {restraint_count} atoms with k= {self.k} kJ/mol/A^2")
+        logger.info(f"  energy initial: {initial_energy:.2f} kcal/mol")
+        logger.info(f"  energy final: {final_energy:.2f} kcal/mol")
+        logger.info(f"  rmsd from original: {rmsd:.3f} Å")
         
         return mol
 
@@ -291,6 +343,8 @@ class ValidComplex:
         Returns:
             None
         """
+        logger.info(f"ligand fixed with SMILES:")
+        logger.info(f"  {smiles}")
         self.smiles = smiles
         self.rdmol = Chem.MolFromSmiles(smiles)
         self.source = Chem.MolFromPDBBlock(self.mem_ligand.getvalue(), removeHs=True, sanitize=False)
@@ -308,6 +362,7 @@ class ValidComplex:
         Returns:
             None
         """
+        logger.info(f"partial charges assigned with {partial_charge_method}")
         self.off_mol = Molecule.from_rdkit(self.rdmolH)
         self.off_mol.assign_partial_charges(partial_charge_method=partial_charge_method)
         self.off_mol.to_file(self.mem_ligand_charges, file_format='sdf')
@@ -315,6 +370,12 @@ class ValidComplex:
         
     def _add_solvent(self) -> None:
         """Solvate simulation box using addSolvent()."""
+        logger.info(f"system solvated with:")
+        logger.info(f"  solvent model: {self.solvent}")
+        logger.info(f"  box padding: {self.box_padding} nm")
+        logger.info(f"  salt concentration: {self.salt_conc} M")
+        logger.info(f"  positive ion: {self.positive_ion}")
+        logger.info(f"  negative ion: {self.negative_ion}")
         self.modeller.addSolvent(
             self.forcefield,
             model= self.solvent,
@@ -333,7 +394,9 @@ class ValidComplex:
                     box_padding: float = 1.0,
                     salt_conc: float = 0.15, # 0.15 M
                     positive_ion: str = 'Na+',
-                    negative_ion: str = 'Cl-',) -> None:
+                    negative_ion: str = 'Cl-',
+                    h_mass_factor: float = 3.0,
+                    ) -> None:
         """Build Openmm System object.
 
         Notes:
@@ -358,11 +421,11 @@ class ValidComplex:
             salt_conc (float, optional): salt concentration in M. Defaults to 0.15.
             positive_ion (str, optional): positive ion. Defaults to 'Na+'.
             negative_ion (str, optional): negative ion. Defaults to 'Cl-'.
+            h_mass_factor (float, optional): hydrogen mass repartitioning factor. Defaults to 3.0.
 
         Returns:
             openmm.System: OpenMM SyStem object.
         """
-        
         self.modeller = app.Modeller(
             self.protein_modeller.topology, 
             self.protein_modeller.positions,
@@ -373,6 +436,10 @@ class ValidComplex:
             self.off_mol.to_topology().to_openmm(), 
             self.off_mol.conformers[0].to_openmm(),
             )
+        
+        self._check_clashes(
+            self.modeller.topology,
+            self.modeller.positions)
         
         # force field
         self.forcefield = app.ForceField(ff_protein, ff_water)
@@ -393,12 +460,35 @@ class ValidComplex:
             self.modeller.topology,
             nonbondedMethod= app.PME,
             nonbondedCutoff= 1.0 * unit.nanometer,
-            constraints= app.HBonds
+            constraints= app.HBonds,
+            rigidWater= True, # fix water geometry
         )
+        logger.info(f"system built with:")
+        logger.info(f"  {ff_protein}")
+        logger.info(f"  {ff_ligand}")
+        logger.info(f"  {ff_water}")
 
         self.topology = self.modeller.topology
         self.positions = self.modeller.positions
-        self._add_restrained_atoms()
+        self.save_complex() # topology & positions
+        
+        self._add_posres() # posres should be added to system before creating simulation
+        self.save_system() # system has the positional restraints info.
+        logger.info(f"system saved - {self.parent / f'{self.prefix}_system.xml'}")
+
+        # hydrogen mass repartitioning (HMR)
+        self.system_hmr = self.forcefield.createSystem(
+            self.modeller.topology,
+            nonbondedMethod= app.PME,
+            nonbondedCutoff= 1.0 * unit.nanometer,
+            constraints= app.HBonds,
+            rigidWater= True, # fix water geometry
+            hydrogenMass= h_mass_factor * 1.008 * unit.amu,
+        )
+        logger.info(f"hydrogen mass repartitioning applied with factor {h_mass_factor}")
+        # HMR stage does not require posres
+        self.save_system(hmr=True) # system has the positional restraints info.
+        logger.info(f"system saved - {self.parent / f'{self.prefix}_system_hmr.xml'}")
 
 
     def save_protein(self) -> None:
@@ -462,3 +552,112 @@ class ValidComplex:
         self.positions = pdb.positions
 
         return True
+    
+
+    def save_system(self, hmr: bool = False) -> None:
+        # system contains positional restraints (CustomExternalForce)
+        if hmr:
+            filename = self.parent / f"{self.prefix}_system_hmr.xml"
+            with open(filename, "w") as f:
+                f.write(XmlSerializer.serialize(self.system_hmr))
+        else:
+            filename = self.parent / f"{self.prefix}_system.xml"
+            with open(filename, "w") as f:
+                f.write(XmlSerializer.serialize(self.system))
+
+    
+    def load_system(self, hmr: bool = False) -> bool:
+        if hmr:
+            filename = self.parent / f"{self.prefix}_system_hmr.xml"
+        else:
+            filename = self.parent / f"{self.prefix}_system.xml"
+        if not filename.exists():
+            return False
+        with open(filename, "r") as f:
+            self.system = XmlSerializer.deserialize(f.read())
+        return True
+    
+
+    def _get_bonded_atom_pairs(self, topology) -> list:
+        bonded_12 = [tuple(sorted([bond.atom1.index, bond.atom2.index])) for bond in topology.bonds()]
+        return bonded_12
+    
+
+    def _get_13_14_atom_pairs(self, topology) -> tuple:
+        # Step 1: Build an adjacency list (1-2 bonds)
+        adj = {}
+        for bond in topology.bonds():
+            i, j = bond.atom1.index, bond.atom2.index
+            adj.setdefault(i, set()).add(j)
+            adj.setdefault(j, set()).add(i)
+
+        # Step 2: Find 1-3 pairs (neighbors of neighbors)
+        pairs_13 = set()
+        for b in adj:
+            for middle_atom in adj[b]:
+                for c in adj[middle_atom]:
+                    if c != b: # Exclude the starting atom (1-1)
+                        # Use a sorted tuple to avoid (i,j) and (j,i) duplicates
+                        pair = tuple(sorted((b, c)))
+                        # Ensure it's not a 1-2 bond (e.g., in rings)
+                        if pair[1] not in adj[pair[0]]:
+                            pairs_13.add(pair)
+        pairs_14 = set()
+        for a in adj:
+            for b in adj[a]:
+                for c in adj[b]:
+                    if c == a: continue
+                    for d in adj[c]:
+                        # Exclude self (1-1), 1-2 (d==b), and 1-3 (d==a)
+                        if d != a and d != b:
+                            # Standardize order to avoid duplicates (i,j) vs (j,i)
+                            pair = tuple(sorted((a, d)))
+                            # Verify the distance is exactly 3 bonds
+                            # (Relevant for rings where 1-4 might also be 1-2 or 1-3)
+                            is_shorter = (d in adj[a]) or any(d in adj[n] for n in adj[a])
+                            if not is_shorter:
+                                pairs_14.add(pair)
+                                
+        return list(pairs_13), list(pairs_14)
+
+
+    def _check_clashes(self, topology, positions, threshold: float = 1.5) -> float:
+        """Check for steric clashes in the system.
+        Notes:
+            Van der Waals radii (in Angstroms): H: 1.20, C: 1.70, N: 1.55, O: 1.52
+            Bond lengths (in Angstroms): C-H: 1.09, C-C: 1.54, C-N: 1.47, C-O: 1.43, N-H: 1.01, O-H: 0.96
+
+        Args:
+            threshold (float, optional): distance threshold to consider as close contact. Defaults to 1.5 A.
+        """
+        from scipy.spatial.distance import pdist, squareform # SciPy is efficient
+
+        positions_A = positions.value_in_unit(unit.angstrom)
+        # Calculate all pairwise distances (efficiently using broadcasting)
+        # For specific residues, you might need to slice the array first
+        # distances_matrix = np.linalg.norm(positions_np[indices1][:, np.newaxis, :] - positions_np[indices2], axis=2)
+        
+        distances_flat = pdist(positions_A)
+        distances_matrix = squareform(distances_flat)
+
+        # Assign the new value to the lower triangle
+        lower_indices = np.tril_indices_from(distances_matrix, k=0) # diagonal included 
+        distances_matrix[lower_indices] = 100.0
+
+        # indices where distance < cutoff
+        close_atom_pair_indices = np.where(distances_matrix < threshold)
+
+        bonded = [tuple(sorted([bond.atom1.index, bond.atom2.index])) for bond in topology.bonds()]
+        bonded_13, bonded_14 = self._get_13_14_atom_pairs(topology)
+
+        # close atom pair indices excluding bonded (1-2), 1-3, and 1-4
+        clashing_atoms = [(i, j) for i, j in zip(*close_atom_pair_indices) if not ((i,j) in bonded or (i,j) in bonded_13 or (i,j) in bonded_14)]
+
+        logger.info(f"clashing atom pairs (distance < {threshold} A): {len(clashing_atoms)}")
+        for i, j in clashing_atoms:
+            a1 = list(topology.atoms())[i]
+            a2 = list(topology.atoms())[j]
+            a1_id = f'{a1.residue.name:<4} {a1.residue.id:<4} {a1.name:<4}'
+            a2_id = f'{a2.residue.name:<4} {a2.residue.id:<4} {a2.name:<4}'
+            d = distances_matrix[i, j] # Get actual distance for reporting
+            logger.info(f"  {a1_id} & {a2_id}: {d:.3f} A")
